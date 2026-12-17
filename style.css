@@ -88,7 +88,7 @@ body[data-page=overview] main,body[data-page=choose] main{padding:4px 0 28px;dis
 @keyframes fly{0%{transform:scale(0);opacity:0}35%{opacity:1}78%{opacity:1}100%{opacity:0;transform:translate(var(--x),var(--y)) rotate(var(--twist)) scale(1.35)}}
 .still .crossing span,.still .puff{display:none}
 @media(max-width:460px){.actions .primary{font-size:15px;padding:11px 13px}.actions button{font-size:14px}.actions{gap:4px}}
-.sectionLinks{display:flex;justify-content:space-between;margin:-9px 0 8px}
+.sectionLinks{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;margin:-9px 0 8px}
 .sectionLinks button{font-size:14px;min-height:36px;padding:4px}
 [data-page=question] .actions{display:grid;grid-template-columns:1fr auto 1fr;gap:6px}
 [data-page=question] .actions button{padding-inline:8px;touch-action:manipulation}

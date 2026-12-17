@@ -195,7 +195,8 @@ function overview(){
   const at=prompts[g.cursor]?.section===i
   return {title,short:['Luteal','Period','Follicular','Ovulation','Daily life','Friendship','Your words'][i],sub:short[i]+' · '+ids.filter(j=>answered(g.answers[j])).length+' of '+ids.length+' answered',art:[43,32,37,40,60,17,23][i],go:at&&g.seen.length?'Continue here':i===0?'Start here':'Open section',action:'section:'+i}
  })
- let extra=(g.cursor===-1||answeredIds().length||state.entries.some(x=>x.start||Object.keys(x.days||{}).length))?'<div style="margin-top:12px">'+btn('Review & send answers','review')+'</div>':''
+ const hasAny=answeredIds().length||state.entries.some(x=>x.start||Object.keys(x.days||{}).length)
+ let extra=(g.cursor===-1||hasAny)?'<div class="row" style="justify-content:center;margin:12px 0">'+main('Review & send answers','submitPreview')+btn('Edit answers','review')+'</div>':''
  extra+='<div class="dateTools"><small>'+label(e)+'</small>'+link('Edit dates','calendar')+link('Add a day note','note')+'</div>'+daynotes(e)
  chooser('overview','Your cycle, in your words','Answer once for all your periods. Think about how you usually feel.',items,extra,prompts[g.cursor]?.section??0)
 }
@@ -203,7 +204,7 @@ function journal(){
  state.entries.sort((a,b)=>b.start.localeCompare(a.start)||b.id-a.id)
  let h=title('My journal',state.entries.length?'All dates open the same answers. Your day notes stay with their own dates.':'No entries yet. Dates are optional.')+'<div class="row">'+main('Add a period','new')+btn('Without dates','undated')+'</div>'
  for(let e of state.entries)h+='<div class="item"><b>'+label(e)+'</b><small>'+Object.keys(e.days||{}).length+' day notes</small><div class="row">'+btn('Open','open:'+e.id)+btn('Edit dates','datesOf:'+e.id)+link('Delete','remove:'+e.id)+'</div></div>'
- if(state.entries.length)h+=btn('Review all answers','review')
+ if(state.entries.length||answeredIds().length)h+='<div class="row" style="margin:10px 0">'+main('Review & send answers','submitPreview')+btn('Edit answers','review')+'</div>'
  if(!state.entries.length&&state.guide.seen.length)h+=btn('Return to my answers','undated')
  h+=storageInfo()+'<div class="row">'+link('Privacy','privacy')+link('Delete everything','erase')+'</div>'
  show('journal',h,22)
@@ -236,7 +237,8 @@ function question(i,edit=false){
  h+=input('Write in your own words (optional)','note',a.note,p.options.length?2:4)
  h+='<div class="actions">'+btn(j>0?'Back':'Sections',j>0?'back':'overview')+link('Skip','skip')+main('Next','next')+'</div>'
  h+='<div id="reaction" role="status"></div>'
- h='<div class="sectionLinks">'+link('All sections','overview')+(p.section<6?link(p.section<4?'Skip this phase':'Skip section','skipPhase'):'')+'</div>'+h
+ const hasAny=answeredIds().length||state.entries.some(x=>x.start||Object.keys(x.days||{}).length)
+ h='<div class="sectionLinks">'+link('All sections','overview')+(hasAny?link('Review & send','submitPreview'):'')+(p.section<6?link(p.section<4?'Skip this phase':'Skip section','skipPhase'):'')+'</div>'+h
  // Keep the canvas mounted within a phase. Only the card and sticker change.
  if(sameStage){
   stop()
@@ -367,9 +369,9 @@ function submitPreview(){
  let h=title('Check what you’re sending','Nothing is sent until you tap Send now. Once sent, these dates and answers are saved to my Firebase database.')
  h+='<div class="soft"><small>Included: '+counts.answered+' answered question'+(counts.answered===1?'':'s')+(includeDatesInSubmit?', '+counts.entries+' period entr'+(counts.entries===1?'y':'ies')+', '+counts.dayNotes+' day note'+(counts.dayNotes===1?'':'s'):' (period dates & day notes excluded)')+'.</small></div>'
  h+=check('Include my saved period dates & day notes','includeDates',includeDatesInSubmit)
- h+='<div class="soft"><pre id="submitCopy">'+escapeText(data.summaryText)+'</pre></div>'
  h+='<div role="alert" class="error" id="sendError"></div>'
- h+='<div class="row">'+(hasContent?btn(sendingFirebase?'Sending…':'Send now','sendFirebase','primary','id="sendBtn" '+(sendingFirebase?'disabled':'')):'')+btn('Back to review','review')+link('Download copy','download')+'</div>'
+ h+='<div class="row" style="margin:10px 0 14px">'+(hasContent?btn(sendingFirebase?'Sending…':'Send now','sendFirebase','primary','id="sendBtn" '+(sendingFirebase?'disabled':'')):'')+btn('Edit answers','review')+link('Download copy','download')+'</div>'
+ h+='<div class="soft" style="max-height:42svh;overflow:auto"><pre id="submitCopy">'+escapeText(data.summaryText)+'</pre></div>'
  show('preview',h)
 }
 async function sendFirebase(){
@@ -385,14 +387,18 @@ async function sendFirebase(){
   const res=await fetch('https://firestore.googleapis.com/v1/projects/'+fbConfig.projectId+'/databases/(default)/documents/responses?key='+encodeURIComponent(fbConfig.apiKey),{
    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:toFirestoreFields(payload)})
   })
-  if(!res.ok)throw new Error('HTTP '+res.status)
+  if(!res.ok){
+   let detail=''
+   try{detail=(await res.text()).slice(0,140)}catch{}
+   throw new Error('HTTP '+res.status+(detail?' — '+detail:''))
+  }
   sendingFirebase=false
   chime('end')
   show('sent',title('Sent—thank you!','Your reviewed dates and answers have been saved.')+'<p>Everything also remains saved on this browser unless you clear it.</p><div class="row">'+main('Back to home','home')+btn('My journal','journal')+btn('My stickers','stickers')+'</div>',23)
- }catch{
+ }catch(err){
   sendingFirebase=false
   if(btnEl){btnEl.disabled=false;btnEl.textContent='Send now'}
-  if(errEl)errEl.textContent='Could not send right now. Check your connection and try again, or download a copy.'
+  if(errEl)errEl.textContent='Could not send right now ('+(err?.message||'network error')+'). Check your connection and try again, or download a copy.'
  }
 }
 function review(){
