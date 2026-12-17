@@ -1,10 +1,10 @@
 'use strict'
 const el=id=>document.getElementById(id),app=el('app'),dlg=el('dlg'),key='littleJournalV2'
 const emptyGuide=()=>({answers:{},cursor:0,seen:[],positions:{},oldStickers:[]})
-const blank=()=>({guide:emptyGuide(),entries:[],active:null,dark:false,still:matchMedia('(prefers-reduced-motion: reduce)').matches})
+const blank=()=>({guide:emptyGuide(),entries:[],active:null,dark:false,still:matchMedia('(prefers-reduced-motion: reduce)').matches,shareMode:null,liveId:'',editKey:''})
 let state=blank(),persist=false,old=false,screen='',draft=null,month,slot='start',cur=0,editing=false,chosen=[],noticeTimer,reading=null
 try{old=!!localStorage.getItem('littleThings1');const saved=localStorage.getItem(key);if(saved){state=JSON.parse(saved);persist=true}}catch{}
-state.guide??=emptyGuide()
+state.guide??=emptyGuide();state.shareMode??=null;state.liveId??='';state.editKey??=''
 for(const e of state.entries){
  if(e.version===6)continue
  const source=e.version===5?friendQuestions:e.version===4?priorQuestions:e.version===3?previousPhases:earlier
@@ -68,7 +68,85 @@ function speak(){
 }
 const listen=()=>window.speechSynthesis&&window.SpeechSynthesisUtterance?btn('▷ Read aloud','listen','speak','id="listen"'):''
 const fbConfig={projectId:'littlethings-8f545',apiKey:'AIzaSyBUXAxwYHOT8kT21qjooB-X7tQfV60mZYw'}
-let includeDatesInSubmit=true,sendingFirebase=false
+let includeDatesInSubmit=true,sendingFirebase=false,liveTimer=null,liveInFlight=false,liveQueued=false,liveSynced=false,liveDirty=false,liveBadgeText='● Live'
+function genId(){
+ if(globalThis.crypto?.randomUUID)return crypto.randomUUID().replaceAll('-','')
+ return Date.now().toString(36)+Math.random().toString(36).slice(2,12)
+}
+function setLiveBadge(text){
+ if(text)liveBadgeText=text
+ const b=el('livePill')
+ if(!b)return
+ const on=state.shareMode==='live'
+ b.hidden=!on
+ if(on)b.textContent=liveBadgeText
+}
+function hasAnyData(){return answeredIds().length>0||state.entries.some(x=>x.start||Object.keys(x.days||{}).length)}
+function markLiveDirty(immediate=false){
+ if(state.shareMode!=='live')return
+ liveDirty=true
+ clearTimeout(liveTimer)
+ if(immediate)flushLiveSync()
+ else liveTimer=setTimeout(()=>flushLiveSync(),800)
+}
+async function flushLiveSync(useKeepalive=false){
+ if(state.shareMode!=='live')return
+ clearTimeout(liveTimer)
+ const data=submissionData(true)
+ if(!data.entries.length&&!data.answers.length&&!liveSynced){liveDirty=false;return}
+ state.liveId||='live_'+genId()
+ state.editKey||=genId()
+ save()
+ const payload={submittedAt:new Date().toISOString(),editKey:state.editKey,entries:data.entries,answers:data.answers,summaryText:data.summaryText,counts:data.counts}
+ const body=JSON.stringify({fields:toFirestoreFields(payload)})
+ const url='https://firestore.googleapis.com/v1/projects/'+fbConfig.projectId+'/databases/(default)/documents/responses/'+encodeURIComponent(state.liveId)+'?key='+encodeURIComponent(fbConfig.apiKey)
+ if(useKeepalive){
+  if(body.length<60000){
+   liveDirty=false
+   try{fetch(url,{method:'PATCH',headers:{'Content-Type':'application/json'},body,keepalive:true})}catch{}
+  }
+  return
+ }
+ if(liveInFlight){liveQueued=true;return}
+ liveInFlight=true
+ liveDirty=false
+ setLiveBadge('● Syncing…')
+ try{
+  const res=await fetch(url,{method:'PATCH',headers:{'Content-Type':'application/json'},body})
+  if(!res.ok){
+   let detail=''
+   try{detail=(await res.text()).slice(0,120)}catch{}
+   throw new Error('HTTP '+res.status+(detail?' — '+detail:''))
+  }
+  liveSynced=true
+  setLiveBadge('● Synced')
+ }catch(err){
+  liveDirty=true
+  setLiveBadge('● Sync retry')
+  notify('Live sync failed ('+(err?.message||'offline')+'). Saved on device.')
+ }finally{
+  liveInFlight=false
+  if(liveQueued){liveQueued=false;flushLiveSync()}
+ }
+}
+function setShareMode(mode){
+ state.shareMode=mode
+ if(mode==='live'){
+  state.liveId||='live_'+genId()
+  state.editKey||=genId()
+  liveBadgeText='● Live'
+ }else{
+  clearTimeout(liveTimer);liveDirty=false
+ }
+ save();setLiveBadge()
+ if(mode==='live'&&hasAnyData())markLiveDirty(true)
+}
+function askConsent(nextAct){
+ stop()
+ const html='<p>Before you begin: all period dates, day notes, and answers you enter can be sent to my side (saved in my Firebase database as you fill them in) so I can see and understand them—or kept private on your phone until you tap <b>Send now</b>.</p><p>You can turn live sharing off anytime in Settings.</p><div class="row" style="margin-top:12px">'+main('Allow live sharing as I answer','consentLive:'+nextAct)+btn('Keep private until I send','consentManual:'+nextAct)+'</div>'
+ dlg.innerHTML='<h2>Before we start</h2>'+html+'<div>'+link('Close','close')+'</div>'
+ if(!dlg.open)dlg.showModal()
+}
 function toFirestoreValue(v){
  if(v===null||v===undefined)return {nullValue:null}
  if(typeof v==='boolean')return {booleanValue:v}
@@ -82,11 +160,17 @@ function toFirestoreFields(obj){
  for(const [k,v] of Object.entries(obj))out[k]=toFirestoreValue(v)
  return out
 }
-const privacy='<p>I made this to understand what your periods feel like and how to support you. Nothing is sent automatically while you type or browse.</p><p>When you finish, you can review your period dates, day notes, and questionnaire answers and tap Send now to submit them to me (saved in Firebase), or keep everything private on your device. Submitted copies can’t be recalled here.</p>'
+const privacy='<p>I made this to understand what your periods feel like and how to support you.</p><p>If you choose <b>Allow live sharing</b>, your saved period dates, day notes, and answers update my Firebase database as you enter them. If you choose <b>Keep private</b>, nothing leaves your device unless you tap <b>Review &amp; send</b> → <b>Send now</b>. You can switch modes anytime in Settings.</p>'
 const storageInfo=()=>check('Save on this browser','save',persist)+'<small>'+(persist?'Anyone with access to this browser profile may read your journal. Turning this off removes its saved copy.':'Only in this tab. Refreshing or closing it clears unsaved entries.')+'</small>'
-function settings(){popup('Your settings',storageInfo()+check('Reduce movement','motion',state.still)+check('Night colours','night',state.dark)+privacy+(old?'<p>A saved copy from the old questionnaire is still on this browser.</p>'+btn('Download old answers','legacy'):'')+link('Delete everything','erase'))}
+function settings(){popup('Your settings',check('Share answers live to Firebase as I fill them in','liveShare',state.shareMode==='live')+'<small>When on, your saved period dates, day notes, and answers sync automatically to my Firebase database. Turn off anytime to keep changes local.</small>'+storageInfo()+check('Reduce movement','motion',state.still)+check('Night colours','night',state.dark)+privacy+(old?'<p>A saved copy from the old questionnaire is still on this browser.</p>'+btn('Download old answers','legacy'):'')+link('Delete everything','erase'))}
+function consentStatusBox(){
+ if(state.shareMode==='live')return '<div class="soft" id="consentBox"><b>● Sharing live with me</b><small>Your saved dates, day notes, and answers update my Firebase database automatically as you fill them in. '+link('Turn off','setShare:manual')+'</small></div>'
+ if(state.shareMode==='manual')return '<div class="soft" id="consentBox"><b>Private until you send</b><small>Nothing is sent automatically. Only what you submit via <b>Review &amp; send</b> goes to Firebase. '+link('Allow live sharing','setShare:live')+'</small></div>'
+ return '<div class="soft" id="consentBox"><b>Before you begin</b><small>All dates, day notes, and answers you enter can update my Firebase database automatically so I can see them—or stay private on your phone until you tap Send now.</small><div class="row" style="margin-top:8px">'+btn('Allow live sharing','setShare:live','primary')+btn('Keep private for now','setShare:manual')+'</div></div>'
+}
 function home(){
- show('home','<div class="tag">MY PERIOD JOURNAL</div>'+title('Your period,<br><em>in your words.</em>','I’m glad we’re friends. Since we only talk online, I can’t always tell when you’d like to chat or when you need space. This is a place to put that into words.')+'<p>Add any periods you remember. You only answer once, no matter how many dates you add.</p><div class="row">'+main(record()?'Continue questions':'Add a period',record()?'resume':'new')+btn(record()?'Add periods':'Skip dates',record()?'new':'undated')+'</div><div class="actions">'+link('How to add periods','new')+link('Who sees this?','privacy')+listen()+'</div>'+storageInfo(),0)
+ setLiveBadge()
+ show('home','<div class="tag">MY PERIOD JOURNAL</div>'+title('Your period,<br><em>in your words.</em>','I’m glad we’re friends. Since we only talk online, I can’t always tell when you’d like to chat or when you need space. This is a place to put that into words.')+'<p>Add any periods you remember. You only answer once, no matter how many dates you add.</p>'+consentStatusBox()+'<div class="row">'+main(record()?'Continue questions':'Add a period',record()?'resume':'new')+btn(record()?'Add periods':'Skip dates',record()?'new':'undated')+'</div><div class="actions">'+link('How to add periods','new')+link('Who sees this?','privacy')+listen()+'</div>'+storageInfo(),0)
 }
 function pause(){popup('Take your time','<img style="display:block;width:130px;margin:auto" src="art/24.webp" alt="">'+storageInfo()+'<p>Finish saving any open date changes before leaving.</p>'+main('Resume','close'))}
 const pad=n=>String(n).padStart(2,'0')
@@ -165,7 +249,7 @@ function validate(d){
 function commit(d){
  let previous=state.entries.findIndex(e=>e.id===d.id);state.active=d.id
  if(previous>=0)state.entries[previous]=d;else state.entries.unshift(d)
- draft=null;save();if(d.start)savedPeriods();else overview()
+ draft=null;save();if(d.start)markLiveDirty(true);if(d.start)savedPeriods();else overview()
 }
 let noteKey=''
 function daynotes(e,controls=true){
@@ -173,7 +257,7 @@ function daynotes(e,controls=true){
 }
 function dayEditor(day=''){
  const e=record();noteKey=day
- show('note','<div class="tag">PRIVATE DAY NOTE</div>'+title('How did you feel that day?','Write about your mood, any pain or what helped.')+'<label>Day<input type="date" id="dayDate" max="'+today()+'" value="'+(day||e.start||today())+'"></label>'+input('How I felt','daily',e.days?.[day]||'',5)+'<div role="alert" class="error" id="error"></div><div class="actions">'+btn('Cancel','overview')+main('Save note','saveNote')+'</div>',27)
+ show('note','<div class="tag">'+(state.shareMode==='live'?'DAY NOTE · SHARED LIVE':'DAY NOTE')+'</div>'+title('How did you feel that day?','Write about your mood, any pain or what helped.')+'<label>Day<input type="date" id="dayDate" max="'+today()+'" value="'+(day||e.start||today())+'"></label>'+input('How I felt','daily',e.days?.[day]||'',5)+'<div role="alert" class="error" id="error"></div><div class="actions">'+btn('Cancel','overview')+main('Save note','saveNote')+'</div>',27)
 }
 function saveNote(){
  const e=record(),day=el('dayDate').value,body=app.querySelector('textarea').value.trim()
@@ -182,7 +266,7 @@ function saveNote(){
  e.days??={}
  if(noteKey!==day&&e.days[day])return el('error').textContent='There’s a note for this date. Edit it from the entry instead.'
  if(noteKey)delete e.days[noteKey]
- e.days[day]=body;save();overview()
+ e.days[day]=body;save();markLiveDirty(true);overview()
 }
 function chooser(page,h,sub,items,extra,start=0){
  show(page,'<div class="carousel">'+title(h,sub)+'<div class="viewport"><div id="stage" aria-hidden="true"></div>'+btn('‹','prevWorld','navWorld','aria-label="Previous choice"')+btn('›','nextWorld','navWorld','aria-label="Next choice"')+'</div><div id="dots"></div><div id="selection" aria-live="polite"></div><div class="jumpLinks">'+items.map((x,i)=>btn(x.short||x.title,x.action)).join('')+'</div>'+extra+'</div>')
@@ -273,7 +357,7 @@ function pick(k,b){
  else a.picks=[...a.picks.filter(x=>!exclusive.includes(x)),s]
  save()
  document.querySelectorAll('.choices button').forEach((v,j)=>{const on=a.picks.includes(p.options[j]);v.classList.toggle('on',on);v.setAttribute('aria-pressed',String(on))})
- refreshNext();react(s,p,a.picks.includes(s))
+ refreshNext();react(s,p,a.picks.includes(s));markLiveDirty(true)
 }
 let crossing=false
 const scenes=[
@@ -332,7 +416,7 @@ function goToQuestion(n){
  fallbackTimer=setTimeout(done,state.still?450:2150)
  chime(['soft','rest','joy','turn','food','joy','soft'][after])
 }
-function move(delta){const n=adjacent(delta);if(delta<0&&n===undefined)return;goToQuestion(n)}
+function move(delta){const n=adjacent(delta);if(delta<0&&n===undefined)return;if(liveDirty)flushLiveSync();goToQuestion(n)}
 function finish(){
  chime('end');show('finish',title('Thank you for giving me the chance to understand you better.','I’m glad we became friends online. When you’re ready, you can review your dates and answers and choose whether to send them to me.')+listen()+'<div class="row">'+main('Review & send answers','submitPreview')+btn('Edit answers','review')+btn('Keep private','journal')+btn('My stickers','stickers')+'</div>'+storageInfo(),23)
 }
@@ -382,16 +466,24 @@ async function sendFirebase(){
  const btnEl=el('sendBtn'),errEl=el('sendError')
  if(btnEl){btnEl.disabled=true;btnEl.textContent='Sending…'}
  if(errEl)errEl.textContent=''
- const payload={submittedAt:new Date().toISOString(),entries:data.entries,answers:data.answers,summaryText:data.summaryText,counts:data.counts}
+ const useLive=state.shareMode==='live'&&includeDatesInSubmit
+ if(useLive){
+  state.liveId||='live_'+genId()
+  state.editKey||=genId()
+  save()
+ }
+ const payload={submittedAt:new Date().toISOString(),...(useLive?{editKey:state.editKey}:{}),entries:data.entries,answers:data.answers,summaryText:data.summaryText,counts:data.counts}
+ const url='https://firestore.googleapis.com/v1/projects/'+fbConfig.projectId+'/databases/(default)/documents/responses'+(useLive?'/'+encodeURIComponent(state.liveId):'')+'?key='+encodeURIComponent(fbConfig.apiKey)
  try{
-  const res=await fetch('https://firestore.googleapis.com/v1/projects/'+fbConfig.projectId+'/databases/(default)/documents/responses?key='+encodeURIComponent(fbConfig.apiKey),{
-   method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:toFirestoreFields(payload)})
+  const res=await fetch(url,{
+   method:useLive?'PATCH':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:toFirestoreFields(payload)})
   })
   if(!res.ok){
    let detail=''
    try{detail=(await res.text()).slice(0,140)}catch{}
    throw new Error('HTTP '+res.status+(detail?' — '+detail:''))
   }
+  if(useLive){liveSynced=true;liveDirty=false;setLiveBadge('● Synced')}
   sendingFirebase=false
   chime('end')
   show('sent',title('Sent—thank you!','Your reviewed dates and answers have been saved.')+'<p>Everything also remains saved on this browser unless you clear it.</p><div class="row">'+main('Back to home','home')+btn('My journal','journal')+btn('My stickers','stickers')+'</div>',23)
@@ -447,7 +539,7 @@ function storage(on){
 }
 document.addEventListener('input',ev=>{
  const f=ev.target.dataset.field
- if(f&&screen==='question'){state.guide.answers[cur][f]=ev.target.value;save();if(f==='pain')refreshNext()}
+ if(f&&screen==='question'){state.guide.answers[cur][f]=ev.target.value;save();if(f==='pain')refreshNext();markLiveDirty(false)}
 })
 document.addEventListener('change',ev=>{
  const t=ev.target,on=t.checked
@@ -460,12 +552,14 @@ document.addEventListener('change',ev=>{
  const [k,j]=(t.dataset.check||'').split(':')
  switch(k){
  case 'save':storage(on);break
+ case 'liveShare':setShareMode(on?'live':'manual');if(screen==='home')home();notify(on?'Live sharing turned on':'Live sharing turned off');break
  case 'motion':state.still=on;theme();save();wheel?.turn(0);break
  case 'night':state.dark=on;theme();save();break
  case 'approx':draft.approx=on;break
  case 'choose':chosen=on?[...chosen,+j]:chosen.filter(x=>x!==+j);break
  case 'includeDates':includeDatesInSubmit=on;submitPreview();break
  }
+ if(t.dataset.field==='pain'&&screen==='question'){state.guide.answers[cur].pain=t.value;save();refreshNext();markLiveDirty(true)}
 })
 function resume(){const e=state.guide;if(!record())return journal();if(e.cursor===-1)return finish();question(path().find(i=>i>=e.cursor)??0)}
 document.addEventListener('click',async ev=>{
@@ -485,21 +579,24 @@ document.addEventListener('click',async ev=>{
  case 'note':dayEditor(v);break
  case 'saveNote':saveNote();break
  case 'forget':popup('Delete this day note?',main('Delete note','deleteNote:'+v));break
- case 'deleteNote':delete e.days[v];save();overview();break
- case 'home':home();break
+ case 'deleteNote':delete e.days[v];save();markLiveDirty(true);overview();break
+ case 'home':if(liveDirty)flushLiveSync();home();break
+ case 'setShare':setShareMode(v);if(screen==='home')home();notify(v==='live'?'Live sharing enabled':'Private mode selected');break
+ case 'consentLive':setShareMode('live');dlg.close();runConsentNext(v);break
+ case 'consentManual':setShareMode('manual');dlg.close();runConsentNext(v);break
  case 'settings':settings();break
  case 'privacy':popup('Your words stay yours',privacy);break
  case 'close':dlg.close();break
  case 'pause':pause();break
  case 'listen':speak();break
  case 'legacy':download('previous-answers.json',localStorage.getItem('littleThings1'));break
- case 'journal':journal();break
- case 'new':tutorial();break
- case 'beginDates':calendar();break
+ case 'journal':if(liveDirty)flushLiveSync();journal();break
+ case 'new':if(state.shareMode===null){askConsent('new');break}tutorial();break
+ case 'beginDates':if(state.shareMode===null){askConsent('beginDates');break}calendar();break
  case 'older':calendar(null,true);break
  case 'chooseEntry':chooseEntry();break
  case 'helpDates':popup('One period at a time','<p>Choose the month and year. Tap the first day you bled, then the last. Check the dates and tap Save period.</p><p>Tap Add an earlier period to repeat. Four or five is enough, but even one is useful. Tap Done adding dates whenever you want.</p>');break
- case 'skipPhase':{const n=path().find(i=>prompts[i].section>prompts[cur].section);goToQuestion(n);break}
+ case 'skipPhase':{if(liveDirty)flushLiveSync();const n=path().find(i=>prompts[i].section>prompts[cur].section);goToQuestion(n);break}
  case 'calendar':calendar(e);break
  case 'datesOf':calendar(state.entries.find(r=>r.id===j));break
  case 'prevMonth':case 'nextMonth':month.setMonth(month.getMonth()+(k==='prevMonth'?-1:1));drawDates();break
@@ -508,23 +605,23 @@ document.addEventListener('click',async ev=>{
  case 'changeEnd':changeSlot('end');break
  case 'ongoing':case 'unknown':draft.end='';draft.ongoing=k==='ongoing';draft.unknown=k==='unknown';confirmDates();break
  case 'dates':if(!validate(draft))commit(draft);break
- case 'undated':{const found=state.entries.find(x=>!x.start);commit(found||newEntry());break}
- case 'resume':resume();break
- case 'overview':overview();break
+ case 'undated':{if(state.shareMode===null){askConsent('undated');break}const found=state.entries.find(x=>!x.start);commit(found||newEntry());break}
+ case 'resume':if(state.shareMode===null){askConsent('resume');break}resume();break
+ case 'overview':if(liveDirty)flushLiveSync();overview();break
  case 'open':state.active=j;save();overview();break
  case 'section':{const cursor=state.guide.cursor;question(prompts[cursor]?.section===j&&path().includes(cursor)?cursor:path().find(i=>prompts[i].section===j));break}
  case 'next':move(1);break
  case 'skip':if(answered(state.guide.answers[cur]))popup('Skip this question?',btn('Keep answer and continue','next')+btn('Clear and continue','discard'));else move(1);break
- case 'discard':delete state.guide.answers[cur];save();move(1);break
+ case 'discard':delete state.guide.answers[cur];save();markLiveDirty(true);move(1);break
  case 'back':move(-1);break
  case 'pick':pick(j,b);break
- case 'review':review();break
+ case 'review':if(liveDirty)flushLiveSync();review();break
  case 'edit':question(j,true);break
  case 'clear':popup('Remove this answer?',main('Remove answer','confirmed:'+j));break
- case 'confirmed':delete state.guide.answers[j];save();review();break
+ case 'confirmed':delete state.guide.answers[j];save();markLiveDirty(true);review();break
  case 'share':share();break
  case 'preview':preview();break
- case 'submitPreview':submitPreview();break
+ case 'submitPreview':if(liveDirty)flushLiveSync();submitPreview();break
  case 'sendFirebase':sendFirebase();break
  case 'copy':download('care-message.txt',el('copy').textContent);break
  case 'send':try{await navigator.share({text:el('copy').textContent})}catch(err){if(err.name!=='AbortError')notify('Use Download message on this device.')};break
@@ -532,15 +629,24 @@ document.addEventListener('click',async ev=>{
  const history=state.entries.map(x=>[label(x),...Object.entries(x.days||{}).sort().map(([d,t])=>pretty(d)+'\n'+t),...(x.previous||[]).map(a=>a.title+'\n'+answerText(a.answer))].join('\n\n')).join('\n\n')
  download('private-journal.txt',history+'\n\nMy answers for all periods\n\n'+message(answeredIds()));break}
  case 'clearGuide':popup('Clear answers for all dates?','<p>Your dates, day notes and earlier answers will stay.</p>'+main('Clear answers','clearAll'));break
- case 'clearAll':state.guide=emptyGuide();save();overview();break
+ case 'clearAll':state.guide=emptyGuide();save();markLiveDirty(true);overview();break
  case 'stickers':stickers();break
  case 'reset':state.guide.positions={};save();stickers();break
  case 'png':el('album').toBlob(blob=>blob?download('my-stickers.png',blob):notify('Image unavailable. Try again.'));break
  case 'remove':popup('Delete this date and its notes?','<p>Your questionnaire answers will stay.</p>'+main('Delete entry','delete:'+j));break
- case 'delete':state.entries=state.entries.filter(r=>r.id!==j);if(state.active===j)state.active=state.entries[0]?.id??null;draft=null;chosen=[];save();journal();break
+ case 'delete':state.entries=state.entries.filter(r=>r.id!==j);if(state.active===j)state.active=state.entries[0]?.id??null;draft=null;chosen=[];save();markLiveDirty(true);journal();break
  case 'erase':popup('Delete all journal data?','<p>This clears this browser’s entries, stickers and earlier questionnaire. Downloads and sent copies remain.</p>'+main('Delete everything','wipe'));break
- case 'wipe':try{localStorage.removeItem(key);localStorage.removeItem('littleThings1');old=false}catch{notify('Check your browser storage to confirm removal.')};state=blank();persist=false;draft=null;chosen=[];home();break
+ case 'wipe':clearTimeout(liveTimer);liveDirty=false;liveSynced=false;try{localStorage.removeItem(key);localStorage.removeItem('littleThings1');old=false}catch{notify('Check your browser storage to confirm removal.')};state=blank();persist=false;draft=null;chosen=[];home();break
  }
 })
+function runConsentNext(act){
+ if(act==='new')tutorial()
+ else if(act==='beginDates')calendar()
+ else if(act==='resume')resume()
+ else if(act==='undated'){const found=state.entries.find(x=>!x.start);commit(found||newEntry())}
+ else home()
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&state.shareMode==='live'&&liveDirty)flushLiveSync(true)})
+addEventListener('pagehide',()=>{if(state.shareMode==='live'&&liveDirty)flushLiveSync(true)})
 for(let i=0;i<35;i++)el('stars').insertAdjacentHTML('beforeend','<i style="left:'+Math.random()*95+'%;top:'+Math.random()*96+'%;animation-delay:-'+Math.random()*3+'s">✦</i>')
 home()
