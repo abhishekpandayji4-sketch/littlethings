@@ -67,7 +67,22 @@ function speak(){
  u.onend=()=>{if(reading===u)stop()};u.onerror=()=>{if(reading===u){stop();notify('Voice unavailable. Check your device speech settings.')}};synth.speak(u);animateSticker()
 }
 const listen=()=>window.speechSynthesis&&window.SpeechSynthesisUtterance?btn('▷ Read aloud','listen','speak','id="listen"'):''
-const privacy='<p>I made this to understand what your periods feel like and how to support you. I can’t see what you write here. There’s no automatic sharing or cycle prediction.</p><p>Dates and personal reflections stay in your journal. Only friendship answers you select can go into a message. Check it before sending. Copies you send or download can’t be recalled here.</p>'
+const fbConfig={projectId:'littlethings-8f545',apiKey:'AIzaSyBUXAxwYHOT8kT21qjooB-X7tQfV60mZYw'}
+let includeDatesInSubmit=true,sendingFirebase=false
+function toFirestoreValue(v){
+ if(v===null||v===undefined)return {nullValue:null}
+ if(typeof v==='boolean')return {booleanValue:v}
+ if(typeof v==='number')return Number.isInteger(v)?{integerValue:String(v)}:{doubleValue:v}
+ if(typeof v==='string')return {stringValue:v}
+ if(Array.isArray(v))return {arrayValue:v.length?{values:v.map(toFirestoreValue)}:{}}
+ return {mapValue:Object.keys(v).length?{fields:toFirestoreFields(v)}:{}}
+}
+function toFirestoreFields(obj){
+ const out={}
+ for(const [k,v] of Object.entries(obj))out[k]=toFirestoreValue(v)
+ return out
+}
+const privacy='<p>I made this to understand what your periods feel like and how to support you. Nothing is sent automatically while you type or browse.</p><p>When you finish, you can review your period dates, day notes, and questionnaire answers and tap Send now to submit them to me (saved in Firebase), or keep everything private on your device. Submitted copies can’t be recalled here.</p>'
 const storageInfo=()=>check('Save on this browser','save',persist)+'<small>'+(persist?'Anyone with access to this browser profile may read your journal. Turning this off removes its saved copy.':'Only in this tab. Refreshing or closing it clears unsaved entries.')+'</small>'
 function settings(){popup('Your settings',storageInfo()+check('Reduce movement','motion',state.still)+check('Night colours','night',state.dark)+privacy+(old?'<p>A saved copy from the old questionnaire is still on this browser.</p>'+btn('Download old answers','legacy'):'')+link('Delete everything','erase'))}
 function home(){
@@ -180,7 +195,7 @@ function overview(){
   const at=prompts[g.cursor]?.section===i
   return {title,short:['Luteal','Period','Follicular','Ovulation','Daily life','Friendship','Your words'][i],sub:short[i]+' · '+ids.filter(j=>answered(g.answers[j])).length+' of '+ids.length+' answered',art:[43,32,37,40,60,17,23][i],go:at&&g.seen.length?'Continue here':i===0?'Start here':'Open section',action:'section:'+i}
  })
- let extra=g.cursor===-1?btn('Review answers','review'):''
+ let extra=(g.cursor===-1||answeredIds().length||state.entries.some(x=>x.start||Object.keys(x.days||{}).length))?'<div style="margin-top:12px">'+btn('Review & send answers','review')+'</div>':''
  extra+='<div class="dateTools"><small>'+label(e)+'</small>'+link('Edit dates','calendar')+link('Add a day note','note')+'</div>'+daynotes(e)
  chooser('overview','Your cycle, in your words','Answer once for all your periods. Think about how you usually feel.',items,extra,prompts[g.cursor]?.section??0)
 }
@@ -317,17 +332,74 @@ function goToQuestion(n){
 }
 function move(delta){const n=adjacent(delta);if(delta<0&&n===undefined)return;goToQuestion(n)}
 function finish(){
- chime('end');show('finish',title('Thank you for giving me the chance to understand you better.','I’m glad we became friends online. Whether you want to talk, change the subject or take some time offline, that’s okay with me.')+listen()+'<div class="row">'+main('Review answers','review')+btn('Keep private','journal')+btn('My stickers','stickers')+'</div>'+storageInfo(),23)
+ chime('end');show('finish',title('Thank you for giving me the chance to understand you better.','I’m glad we became friends online. When you’re ready, you can review your dates and answers and choose whether to send them to me.')+listen()+'<div class="row">'+main('Review & send answers','submitPreview')+btn('Edit answers','review')+btn('Keep private','journal')+btn('My stickers','stickers')+'</div>'+storageInfo(),23)
 }
 function answerText(a){
  return [a.picks.join(' · '),...Object.keys(fields).filter(k=>a[k]?.trim()).map(k=>fields[k]+' — '+a[k])].filter(Boolean).join('\n')
 }
 function answeredIds(){return prompts.map((p,i)=>i).filter(i=>answered(state.guide.answers[i]))}
+function submissionData(includeDates=true){
+ const entries=includeDates?[...state.entries].sort((a,b)=>a.start.localeCompare(b.start)||a.id-b.id).filter(x=>x.start||Object.keys(x.days||{}).length).map(x=>({
+  label:label(x),start:x.start||'',end:x.end||'',ongoing:!!x.ongoing,unknown:!!x.unknown,approx:!!x.approx,
+  days:Object.keys(x.days||{}).sort().map(d=>({date:d,pretty:pretty(d),note:x.days[d]}))
+ })):[]
+ const answers=answeredIds().map(i=>{
+  const p=prompts[i],a=state.guide.answers[i]
+  return {section:sections[p.section],title:p.title,picks:[...(a.picks||[])],pain:a.pain||'',note:a.note||'',answer:answerText(a)}
+ })
+ const parts=[]
+ if(entries.length){
+  parts.push('PERIOD DATES & DAY NOTES\n'+entries.map(x=>[x.label,...x.days.map(d=>d.pretty+' — '+d.note)].join('\n')).join('\n\n'))
+ }
+ if(answers.length){
+  parts.push('QUESTIONNAIRE ANSWERS\n'+answers.map(x=>x.section+' — '+x.title+'\n'+x.answer).join('\n\n'))
+ }
+ return {
+  entries,
+  answers,
+  summaryText:parts.join('\n\n')||'(No entries or answers yet.)',
+  counts:{entries:entries.length,dayNotes:entries.reduce((n,x)=>n+x.days.length,0),answered:answers.length}
+ }
+}
+function submitPreview(){
+ const data=submissionData(includeDatesInSubmit),hasContent=data.entries.length||data.answers.length
+ const counts=data.counts
+ let h=title('Check what you’re sending','Nothing is sent until you tap Send now. Once sent, these dates and answers are saved to my Firebase database.')
+ h+='<div class="soft"><small>Included: '+counts.answered+' answered question'+(counts.answered===1?'':'s')+(includeDatesInSubmit?', '+counts.entries+' period entr'+(counts.entries===1?'y':'ies')+', '+counts.dayNotes+' day note'+(counts.dayNotes===1?'':'s'):' (period dates & day notes excluded)')+'.</small></div>'
+ h+=check('Include my saved period dates & day notes','includeDates',includeDatesInSubmit)
+ h+='<div class="soft"><pre id="submitCopy">'+escapeText(data.summaryText)+'</pre></div>'
+ h+='<div role="alert" class="error" id="sendError"></div>'
+ h+='<div class="row">'+(hasContent?btn(sendingFirebase?'Sending…':'Send now','sendFirebase','primary','id="sendBtn" '+(sendingFirebase?'disabled':'')):'')+btn('Back to review','review')+link('Download copy','download')+'</div>'
+ show('preview',h)
+}
+async function sendFirebase(){
+ if(sendingFirebase)return
+ const data=submissionData(includeDatesInSubmit)
+ if(!data.entries.length&&!data.answers.length)return notify('Add at least one date, note, or answer before sending.')
+ sendingFirebase=true
+ const btnEl=el('sendBtn'),errEl=el('sendError')
+ if(btnEl){btnEl.disabled=true;btnEl.textContent='Sending…'}
+ if(errEl)errEl.textContent=''
+ const payload={submittedAt:new Date().toISOString(),entries:data.entries,answers:data.answers,summaryText:data.summaryText,counts:data.counts}
+ try{
+  const res=await fetch('https://firestore.googleapis.com/v1/projects/'+fbConfig.projectId+'/databases/(default)/documents/responses?key='+encodeURIComponent(fbConfig.apiKey),{
+   method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fields:toFirestoreFields(payload)})
+  })
+  if(!res.ok)throw new Error('HTTP '+res.status)
+  sendingFirebase=false
+  chime('end')
+  show('sent',title('Sent—thank you!','Your reviewed dates and answers have been saved.')+'<p>Everything also remains saved on this browser unless you clear it.</p><div class="row">'+main('Back to home','home')+btn('My journal','journal')+btn('My stickers','stickers')+'</div>',23)
+ }catch{
+  sendingFirebase=false
+  if(btnEl){btnEl.disabled=false;btnEl.textContent='Send now'}
+  if(errEl)errEl.textContent='Could not send right now. Check your connection and try again, or download a copy.'
+ }
+}
 function review(){
  const e=record(),ids=answeredIds();chosen=[]
- let h=(state.guide.cursor>=0?main('Continue questions','resume'):'')+title('My answers',ids.length?'Only online friendship answers can be selected for a message. Your dates and other reflections stay private.':'No answers yet.')
- h+='<div class="row">'+btn('Sections','overview')+btn('Edit dates','calendar')+btn('My stickers','stickers')+'</div>'
- if(ids.some(i=>prompts[i].section===5))h+='<div class="actions">'+main('Choose friendship answers','share')+'</div>'
+ let h=(state.guide.cursor>=0?main('Continue questions','resume'):'')+title('My answers',ids.length||state.entries.length?'Nothing is sent automatically. Review your dates and answers below, then tap Review & send answers to submit them to me—or keep them on your device.':'No answers yet.')
+ h+='<div class="row">'+main('Review & send answers','submitPreview')+btn('Sections','overview')+btn('Edit dates','calendar')+btn('My stickers','stickers')+'</div>'
+ if(ids.some(i=>prompts[i].section===5))h+='<div class="actions">'+btn('Choose friendship message only','share')+'</div>'
  h+=link('Download my private journal','download')
  for(const e of state.entries){
  if(e.previous?.length||Object.keys(e.days||{}).length)h+='<h2>'+label(e)+'</h2>'+daynotes(e,false)
@@ -386,6 +458,7 @@ document.addEventListener('change',ev=>{
  case 'night':state.dark=on;theme();save();break
  case 'approx':draft.approx=on;break
  case 'choose':chosen=on?[...chosen,+j]:chosen.filter(x=>x!==+j);break
+ case 'includeDates':includeDatesInSubmit=on;submitPreview();break
  }
 })
 function resume(){const e=state.guide;if(!record())return journal();if(e.cursor===-1)return finish();question(path().find(i=>i>=e.cursor)??0)}
@@ -445,6 +518,8 @@ document.addEventListener('click',async ev=>{
  case 'confirmed':delete state.guide.answers[j];save();review();break
  case 'share':share();break
  case 'preview':preview();break
+ case 'submitPreview':submitPreview();break
+ case 'sendFirebase':sendFirebase();break
  case 'copy':download('care-message.txt',el('copy').textContent);break
  case 'send':try{await navigator.share({text:el('copy').textContent})}catch(err){if(err.name!=='AbortError')notify('Use Download message on this device.')};break
  case 'download':{

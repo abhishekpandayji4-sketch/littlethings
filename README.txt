@@ -11,4 +11,4 @@ Opening index.html directly may restrict 3D artwork or downloads.
 
 Questions are in bank.js. earlier.js preserves earlier wording. app.js handles journal and transitions. world.js handles scenes and sounds. Three.js and Nunito are bundled with their licenses.
 
-No journal entries or Google integration are included. Browser data stays on the original domain and device.
+Browser data stays on the original domain and device unless the user explicitly reviews and clicks "Send now" on the Review & send screen, which submits their reviewed dates and answers to Cloud Firestore (`responses` collection).
